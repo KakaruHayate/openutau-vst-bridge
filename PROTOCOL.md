@@ -1,72 +1,101 @@
-# OpenUtau DAW Integration Protocol
+# OpenUtau DAW Integration API
 
-**Status:** Draft v1 (redesigned — not wire-compatible with PR #2187)
-**Relation to PR #2187:** Mechanism lineage only. The PR's *ideas* are kept (discovery file, hash-deduped incremental sync, heartbeat, reconnect backoff, playback flush); its *code and wire format* are discarded. See §15 for rationale.
-**Intended use:** Contract between the OpenUtau main repo (API/server side) and an independently maintained DAW plugin project (client side).
+**Version 1.3 — Specification**
 
----
+This document specifies the integration contract between OpenUtau and digital audio
+workstation (DAW) plugins. It allows an OpenUtau project to be rendered into one or more
+DAW tracks in real time, with project, track and audio state synchronized incrementally
+and the DAW's transport reflected back into OpenUtau.
 
-## 1. Scope & Goals
+The key words **MUST**, **MUST NOT**, **SHOULD**, **SHOULD NOT**, and **MAY** are to be
+interpreted as described in RFC 2119.
 
-Defines the contract for synchronizing OpenUtau projects, track configuration, and rendered audio into a DAW, plus transport feedback from the DAW.
-
-Goals:
-
-- **Minimal surface in the main repo.** OpenUtau exposes a small, stable local API. Everything plugin/UI-shaped lives in a separate project.
-- **Two-tier framing.** JSON control plane (text-debuggable) + binary data plane for audio. **Audio never travels inside JSON** (no base64, no gzip-wrapped-in-JSON — see §15).
-- **Incremental by default.** Only changed state is pushed; audio is transferred on demand by hash.
-- **Localhost trust only.** No auth; "anything running as the same user may connect".
-
-Non-goals (v1):
-
-- Remote / cross-machine connections.
-- ARA (Audio Random Access) tempo/transport extension.
-- Bidirectional tempo-map sync.
-- **Audio format negotiation.** 44.1 kHz stereo is a hard engine limit of OpenUtau (`WaveFormat.CreateIeeeFloatWaveFormat(44100, 2)` in `PlaybackManager`); the wire format is fixed to match, not negotiated.
+| | |
+|---|---|
+| Current version | `1.3` |
+| Transport | TCP, loopback only |
+| Control plane | newline-delimited JSON over UTF-8 |
+| Data plane | length-prefixed raw binary frames |
+| Audio format | raw `float32` PCM, 44.1 kHz, stereo, interleaved, little-endian |
+| Reference client | `OpenUtau.Core/DawIntegration/` (this repository) |
+| Reference plugin | [KakaruHayate/openutau-vst-bridge](https://github.com/KakaruHayate/openutau-vst-bridge) (VST3/CLAP) |
 
 ---
 
-## 2. Roles & Topology
+## 1. Scope and Goals
+
+The API synchronizes three kinds of state from OpenUtau into a DAW plugin — the project
+document, track configuration, and rendered part audio — and carries transport feedback
+(position, playing state, tempo) from the DAW back to OpenUtau.
+
+Design principles:
+
+- **Minimal surface in OpenUtau.** OpenUtau exposes a small, stable local API. Everything
+  plugin- or UI-shaped lives in the plugin project.
+- **Two-tier framing.** A JSON control plane that stays text-debuggable, and a binary data
+  plane for audio. **Audio never travels inside JSON** — no base64, no embedded encoding.
+- **Incremental by default.** Only changed state is pushed; audio is transferred on demand
+  by content hash.
+- **Pull-based audio.** The plugin requests audio it is missing; the request/response shape
+  gives the plugin backpressure.
+- **Localhost trust only.** No authentication; anything running as the same user may connect.
+
+Non-goals in this version:
+
+- Remote or cross-machine connections.
+- ARA (Audio Random Access) tempo-map integration.
+- Bidirectional tempo-map synchronization.
+- **Audio format negotiation.** 44.1 kHz stereo is a hard limit of OpenUtau's engine
+  (`WaveFormat.CreateIeeeFloatWaveFormat(44100, 2)` in `PlaybackManager`); the wire format
+  is fixed to match and is not negotiated.
+- MIDI input into OpenUtau (reserved for a future version, §6.4).
+
+## 2. Roles and Topology
 
 | Role | Process | Responsibility |
 |---|---|---|
-| **Server** | DAW plugin (VST3/AU/AAX) | Listens on `127.0.0.1:<port>`, publishes a discovery file, answers requests, renders audio to the DAW track |
-| **Client** | OpenUtau main app | Scans for discovery files, connects, pushes project/track/audio state |
+| **Server** | DAW plugin (VST3, AU, CLAP, …) | Listens on `127.0.0.1:<port>`, publishes a discovery file, answers requests, renders received audio into the DAW track |
+| **Client** | OpenUtau | Scans for discovery files, connects, pushes project/track/audio state |
 
-Connection direction: **plugin = TCP server, OpenUtau = TCP client**. One active connection at a time.
+Connection direction is **plugin = TCP server, OpenUtau = TCP client**. OpenUtau never
+listens; the plugin never connects. One active connection per plugin instance.
 
----
+This inversion is deliberate: a plugin instance discovered through its own listening port
+maps one-to-one onto a DAW track the user has just added, with no pairing UI on either
+side.
 
 ## 3. Transport
 
 - **Protocol:** TCP, loopback only (`127.0.0.1`).
-- **Port:** dynamic, chosen by the plugin at startup.
-- **Framing:** two planes on the same socket:
-  - **Control plane:** newline-delimited `UTF-8 <header> <json>\n` lines.
-  - **Data plane:** length-prefixed binary frames for audio (`audio <hash> <length>\n` followed by exactly `length` raw bytes).
-- **Ordering:** TCP ordering + a client-side write mutex. No sequence numbers in v1.
+- **Port:** dynamic, chosen by the plugin at bind time.
+- **Framing:** two planes share one socket, distinguished on receive by the first bytes of
+  a line (§5).
+- **Ordering:** TCP ordering, plus a client-side write mutex. The protocol defines no
+  sequence numbers; a sender MUST serialize its own writes per connection.
 
-### Timeouts & heartbeats
+### 3.1 Timing Constants
 
 | Item | Value | Owner |
 |---|---|---|
 | `init` handshake timeout | 5 s | OpenUtau |
-| Request timeout (control-plane) | 10 s | OpenUtau |
+| Control-plane request timeout | 10 s | OpenUtau |
 | Heartbeat send interval | 5 s | Plugin |
 | Heartbeat liveness check | every 2 s | OpenUtau |
 | Heartbeat dead threshold | 15 s without any message | OpenUtau |
-| Reconnect backoff | 500 ms, 1 s, 2 s (then give up) | OpenUtau |
+| Reconnect backoff | 500 ms, 1 s, 2 s, then give up | OpenUtau |
+| `bindTrack` confirmation wait (1.3) | 3 s after the success response | OpenUtau |
 
----
+## 4. Service Discovery and Version Negotiation
 
-## 4. Service Discovery & Version Negotiation
+### 4.1 Discovery File
 
-### Discovery file
+The plugin publishes one JSON file per instance:
 
-One JSON file per plugin instance:
-
-- **Path:** `%TEMP%/OpenUtau/PluginServers/<name>.json` (per-user temp on all OSes).
-- **Schema (v1):**
+- **Path:** `%TEMP%/OpenUtau/PluginServers/<name>.json` — the per-user temporary directory on
+  Windows and macOS. On Linux, where `TMPDIR` may resolve to a shared directory such as `/tmp`,
+  OpenUtau enforces the trust boundary of §11 before scanning or publishing (owner-only
+  directory permissions; a directory it does not own is refused).
+- **Schema:**
 
 ```json
 {
@@ -76,204 +105,352 @@ One JSON file per plugin instance:
 }
 ```
 
-- Plugin writes/re-writes the file whenever it (re)binds the port; deletes it on shutdown.
-- OpenUtau scans `*.json`, probes each port (attempt `bind(127.0.0.1:<port>)`; if the bind succeeds the server is gone), deletes stale files.
+| Field | Type | Meaning |
+|---|---|---|
+| `port` | integer | The TCP port the instance listens on |
+| `name` | string | Human-readable instance name (shown in OpenUtau's UI) |
+| `apiVersion` | string | Protocol version the instance implements, `"major.minor"` |
 
-### Version negotiation
+Rules:
 
-- `apiVersion` in the discovery file; echoed in `InitResponse`.
-- **Major mismatch** → refuse connection ("plugin protocol incompatible, please update").
-- **Minor skew** → connect; the newer side restricts itself to messages/fields present in the older minor (§10).
+- The plugin **MUST** (re)write the file whenever it binds or re-binds its port, and
+  **MUST** delete it on shutdown.
+- File names **MUST** be unique per instance (e.g. `<plugin name> <port>.json`) so that
+  concurrent instances do not collide.
+- OpenUtau **MUST** scan the directory for `*.json`, probe each advertised port by
+  attempting `bind(127.0.0.1:<port>)` — if the bind succeeds, the advertised server is
+  gone — and delete stale files whose probes succeed.
 
----
+### 4.2 Version Negotiation
+
+- `apiVersion` is carried in the discovery file **and** echoed in the `init` response
+  (§6.1), so an implementation that advertises one version and speaks another is caught.
+- **Major mismatch** → OpenUtau **MUST** refuse the connection and inform the user that
+  the plugin is incompatible and needs updating.
+- **Minor skew** → connect. The newer side **MUST** restrict itself to messages and
+  fields present in the older minor (§10).
 
 ## 5. Message Framing
 
-### 5.1 Control plane (line-based)
+### 5.1 Control Plane (Line-Based JSON)
+
+Every control message is one line: UTF-8 `<header> <json>\n`. The JSON payload may be
+empty (the header is still followed by one space and an empty JSON document, e.g. `{}`).
 
 | Header | Direction | Meaning |
 |---|---|---|
-| `request:<uuid>:<kind>` | OpenUtau → Plugin | Request; plugin MUST reply with `response:<uuid>` |
-| `response:<uuid>` | Plugin → OpenUtau | Reply; JSON envelope `DawResult` |
-| `notification:<kind>` | either | Fire-and-forget; no reply |
-| `close` | OpenUtau → Plugin | Raw string, no payload; clean teardown |
+| `request:<uuid>:<kind>` | OpenUtau → Plugin | A request; the plugin **MUST** reply with `response:<uuid>` |
+| `response:<uuid>` | Plugin → OpenUtau | The reply to a request |
+| `notification:<kind>` | either | Fire-and-forget; no reply exists |
+| `close` | OpenUtau → Plugin | Bare string, no payload; clean teardown |
 
-Response envelope:
+Every response carries a `DawResult` envelope:
 
 ```json
 { "success": true, "data": { }, "error": null }
 ```
 
-Unknown `request:` kinds / malformed JSON → failed envelope, never a dropped connection. Unknown `notification:` kinds → log and ignore.
+- On success `data` holds the response payload defined per message.
+- On failure `success` is `false`, `error` carries a human-readable string, and `data` is
+  `null`.
 
-### 5.2 Data plane (binary audio frames)
+A receiver **MUST** answer an unknown `request:` kind or malformed JSON with a failed
+envelope rather than dropping the connection, and **MUST** log-and-ignore an unknown
+`notification:` kind.
+
+### 5.2 Data Plane (Binary Audio Frames)
 
 ```
 audio <hash> <length>\n
 <length bytes of raw audio>
 ```
 
-- `hash`: decimal XXH64 of the payload bytes, **serialized as a decimal string** (e.g. `"13507256038857166760"`). Never as a JSON number — 64-bit values exceed the 2^53 safe-integer limit of JS/`double` parsers. In the data-plane frame header the hash is the same decimal string (unquoted, as it is outside JSON).
-- `length`: decimal byte count. The receiver MUST read exactly `length` bytes after the header line (the frame does not end at `\n`). A length above **268435456** (256 MiB, `DawAudio.MaxFrameBytes` — about 12.7 minutes of 44.1 kHz stereo float32) is a malformed frame: the receiver MUST refuse it as a protocol error rather than allocate, because the length is peer-controlled. Senders MUST NOT emit frames above this bound.
-- Distinguish the planes on receive: a line starting with `audio ` is a data frame header; anything else is a control line.
+- `hash` — the XXH64 hash of the payload bytes, **serialized as a decimal string**
+  (e.g. `13507256038857166760`). 64-bit hashes **MUST NOT** be serialized as JSON numbers
+  anywhere in the protocol: values above 2^53 exceed the safe-integer range of
+  `double`-based JSON parsers. In a data-plane frame header the hash appears unquoted, as
+  plain text outside JSON.
+- `length` — decimal byte count. The receiver **MUST** read exactly `length` bytes after
+  the header line; the frame does not end at the line break. A length above **268 435 456**
+  (256 MiB, ≈ 12.7 minutes of 44.1 kHz stereo `float32`) **MUST** be refused as a protocol
+  error, never allocated: the length is peer-controlled. Senders **MUST NOT** emit frames
+  above this bound.
+- Plane discrimination on receive: a line starting with `audio ` is a data-frame header;
+  any other line is a control line.
 
----
+## 6. Message Reference
 
-## 6. Message Set
+All JSON payloads below show the inner document that follows the header. `<uuid>` values
+are opaque correlation strings.
 
 ### 6.1 OpenUtau → Plugin
 
 #### `init` (request)
 
-- `request:<uuid>:init`, payload `{ "ustx": "<full USTX project document>" }`
-- Response `data`: `{ "apiVersion": "1.3" }`
-- Sent once at connect; the full project is the baseline. OpenUtau is the sole owner of the project, so the baseline only ever travels outward and is never echoed back.
+```json
+{ "ustx": "<full USTX project document>" }
+```
+
+- Sent exactly once, immediately after connecting; the full project is the baseline for
+  all later incremental updates.
+- `ustx` is OpenUtau's native USTX document, which is YAML — byte-identical to what
+  OpenUtau writes into a `.ustx` file. A plugin may persist it or re-parse it with any
+  YAML reader. It is deliberately **not** a JSON projection of the in-memory project
+  object, which would be lossy.
+- **Response `data`:** `{ "apiVersion": "1.3" }` — the version the plugin implements.
+- OpenUtau is the sole owner of the project: the baseline travels outward only and is
+  never echoed back.
 
 #### `updateUstx` (notification)
 
-- `{ "ustx": "<full USTX project document>" }` — debounced (§7). Whole USTX resent per change in v1.
+```json
+{ "ustx": "<full USTX project document>" }
+```
 
-> **The `ustx` field is OpenUtau's native USTX document, which is YAML** — byte-identical to what `Ustx.Save` writes to a `.ustx` file, so a plugin can persist it or re-parse it with any YAML reader. It is *not* a JSON projection of `UProject`: 64 members are `[YamlIgnore]`, so a JSON serialization would be a different, lossy document.
+- The whole USTX document, resent per change (debounced, §7). Atomic replacement: the
+  receiver **MUST** discard its previous project state on receipt.
 
 #### `updatePartLayout` (request)
 
 ```json
 {
   "parts": [
-    { "trackNo": 0, "trackId": "t4kq2m7xa5b", "startMs": 1200.0, "endMs": 8400.0, "audioHash": "13507256038857166760" }
+    { "trackNo": 0, "trackId": "tq3kz7m2xa5", "startMs": 1200.0, "endMs": 8400.0,
+      "audioHash": "13507256038857166760" }
   ]
 }
 ```
 
-- **v1.3:** `trackId` is the owning track's `id` (see `updateTracks`), taken in the same snapshot as `trackNo`. A plugin bound by id filters parts on it, so a layout that lags behind a reorder (§7: tracks travel in the 1 s stream, the layout in the 5 s one) never plays another track's parts. An empty string for a part whose track is unknown. Always sent, see `updateTracks`.
+| Field | Type | Meaning |
+|---|---|---|
+| `trackNo` | integer | Zero-based index into the last `updateTracks` list |
+| `trackId` | string | **v1.3** — the owning track's stable id (§6.3), taken in the same snapshot as `trackNo` |
+| `startMs` | number | Part start on the shared timeline, milliseconds |
+| `endMs` | number | Part end, same coordinate system |
+| `audioHash` | string | XXH64 (decimal) of that part's rendered audio |
 
-- `audioHash` = XXH64 of that part's rendered audio. Plugin dedupes against audio it already holds (in memory or in its cache). 64-bit is deliberate: collision risk is negligible, and the receiver additionally SHOULD verify the frame `length` as a cheap integrity cross-check.
-- Response `data`: `{ "missingAudios": ["13507256038857166760", ...] }` (decimal strings).
+- A plugin bound by id (§6.3) **MUST** select its parts by `trackId`, not by `trackNo`:
+  `updateTracks` and `updatePartLayout` are separate messages, so after a reorder the
+  position of a track in the last track list can disagree with a layout still in flight,
+  while the id in each layout entry never does.
+- The receiver deduplicates against audio it already holds. It **SHOULD** additionally
+  verify a received frame's `length` against its own hash computation as a cheap
+  integrity cross-check.
+- **Response `data`:** `{ "missingAudios": ["13507256038857166760", …] }` — the hashes the
+  receiver still needs, each a decimal string. An empty array means everything is cached.
 
 #### `updateTracks` (notification)
 
 ```json
-{ "tracks": [ { "id": "t4kq2m7xa5b", "name": "Singer 1", "volume": 0.0, "pan": 0.0, "muted": false, "singer": "Kikyo", "engine": "DIFFSINGER" } ] }
+{ "tracks": [
+    { "id": "tq3kz7m2xa5", "name": "Singer 1", "volume": 0.0, "pan": 0.0, "muted": false,
+      "singer": "Kikyo", "engine": "DIFFSINGER" }
+] }
 ```
 
-- **v1.3:** `id` is the track's stable identity (`UTrack.Id`), saved in the project. It survives reordering, renaming and save/load; a copied, imported or templated track gets a new one, and undoing a track deletion brings the same one back. Treat it as an opaque string. `id` and `trackId` are **always sent, whatever minor was negotiated** — an exception to §4's minor-skew rule: OpenUtau broadcasts one payload to every connection, and gating these fields would strip them from 1.3 plugins whenever a 1.2 plugin is connected too. Older plugins ignore them (§10).
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string | **v1.3** — the track's stable id (§6.3) |
+| `name` | string | Track name |
+| `volume` | number | Track volume in **decibels**, `0` = unity, as stored by OpenUtau |
+| `pan` | number | Track pan in OpenUtau's scale, **-100…+100**, `0` = centre |
+| `muted` | bool | The **effective** mute — solo already resolved against the project |
+| `singer` | string | **v1.2** — track singer's display name; empty string when none assigned |
+| `engine` | string | **v1.2** — render engine key (`CLASSIC`, `WORLDLINE-R`, `DIFFSINGER`, `ENUNU`, `VOGEN`, `VOICEVOX`, …); empty string when no usable renderer |
 
-- `volume`/`pan` are passed through in OpenUtau's internal scale, unconverted: `UTrack.Volume` is **decibels** (`0` = unity) and `UTrack.Pan` is **-100..+100** (`0` = centre).
-- `muted` is the **effective** mute: `UTrack.Muted`, which already has solo resolved against the rest of the project.
-- **v1.2:** `singer` and `engine` are informational fields for a plugin's GUI (track pickers, info windows). `singer` is the track singer's display name (`UTrack.Singer.Name`); `engine` is the render engine key (`UTrack.RendererSettings.renderer`, e.g. `CLASSIC`, `WORLDLINE-R`, `DIFFSINGER`, `ENUNU`, `VOGEN`, `VOICEVOX`). Either is the **empty string** when not applicable (no singer assigned yet / no usable renderer). Neither affects the audio; receivers that don't care may ignore them, and older plugins ignore them implicitly (§10).
-- These fields remain on the wire for compatibility and for peers that need the OpenUtau mixer state. The bridge's default output is **pre-fader**: it does not apply `volume`, `pan`, or `muted`. The DAW owns gain, pan, mute and solo so the dry signal entering its effects chain stays stable while the OpenUtau performance is edited.
-- Pre-fader output is scaled by a **constant output trim of √0.5 (≈ 0.7071, −3.01 dB) per channel**. OpenUtau pans constant-power, so its own playback of a centred track puts cos(π/4) on each channel; a bridge that bypassed panning without this trim would sit a systematic 3 dB above the level the performance was tuned against. The trim is not mixer state: it never follows `volume`, `pan` or `muted`.
-- A bridge may therefore receive a muted track and still request/render its part audio. `muted` is not a request to omit audio from the data plane.
+Notes:
 
-#### `updateProjectInfo` (notification) — v1.1
+- `volume`, `pan` and `muted` are passed through **unconverted**, for peers that want
+  OpenUtau's mixer state. They do **not** govern the audio on the wire (§8): the audio is
+  pre-fader, and the DAW owns gain, pan, mute and solo. A muted track still renders and
+  ships part audio; `muted` is never a request to omit audio.
+- `singer` and `engine` are informational (track pickers, info windows). They do not
+  affect audio, and receivers that do not care may ignore them. Both were added in 1.2;
+  1.1 receivers ignore them implicitly (§10).
+- `id` is sent to every peer, whatever minor it negotiated (§10, 1.2 → 1.3).
+
+#### `updateProjectInfo` (notification) — since 1.1
 
 ```json
 { "name": "my song", "saved": true }
 ```
 
-- What a plugin's info window shows about the project. `name` is the project file's stem; an unsaved project reports `saved` false and an empty `name`.
-- Part of the fast debounced stream (§7): pushed once per full sync and whenever the project is saved or renamed. A plugin may ignore it — it carries no state the mixer or renderer needs.
+- What a plugin's UI may show about the project. `name` is the project file's stem; an
+  unsaved project reports `saved` `false` and an empty `name`.
+- Carries no state the mixer or renderer needs; a plugin may ignore it.
 
-#### `bindTrack` (request) — v1.3
+#### `bindTrack` (request) — since 1.3
 
 ```json
-{ "trackId": "t4kq2m7xa5b" }
+{ "trackId": "tq3kz7m2xa5" }
 ```
 
-- Binds the instance to the track with this `id`, exactly as if it had been picked in the plugin (§6.4). Sent only to plugins that answered `init` with a minor of 3 or more.
-- Response: an empty success. A plugin refuses an id its last `updateTracks` did not carry (failed envelope with a reason); the binding is then unchanged. That includes the moment between `init` and the first `updateTracks`. There is no unbind.
-- The plugin then reports the new binding with `bindingChanged`, like any other change; binding the id it already has changes nothing and sends nothing.
+- Binds the instance to the track with this id (§6.3), exactly as if the user had picked
+  that track in the plugin. OpenUtau sends it only to a peer that negotiated minor 3 or
+  above, and only with the id of a track its project has.
+- **Response `data`:** empty (`{}`) on success. The plugin then reports the new binding with
+  `bindingChanged` (§6.2), like any other binding change; the response alone does not
+  confirm it.
+- The plugin **SHOULD** accept an id that is not in the last `updateTracks` it received: the
+  track may have just been added and the debounced track list (§7) not have arrived yet. The
+  instance is then bound to a missing track (§6.3) until the list catches up. A plugin
+  **MAY** refuse with a failed envelope when it cannot rebind right now (for example, while
+  its track choice is locked by host automation); the binding is then unchanged and no
+  `bindingChanged` follows.
+- OpenUtau waits a bounded time (3 s in the reference client) for the matching
+  `bindingChanged` after a success. If none arrives, it reports the binding as unconfirmed;
+  it does not retry or drop the connection, and the instance's reported binding stays
+  whatever its last `bindingChanged` said.
 
 ### 6.2 Plugin → OpenUtau
 
 #### `getAudio` (request) — audio pull
 
-- `request:<uuid>:getAudio`, payload `{ "hash": "13507256038857166760" }` (decimal string, see §5.2)
-- **Response is a data-plane frame**, not a JSON envelope:
+```json
+{ "hash": "13507256038857166760" }
+```
+
+- Requests the rendered audio for a hash advertised in `updatePartLayout`.
+- **The response is a data-plane frame**, not a JSON envelope:
 
 ```
 audio 13507256038857166760 3528000\n<3528000 raw bytes>
 ```
 
-- Payload encoding (fixed, engine-bound): **raw `float32` PCM, 44.1 kHz, stereo, interleaved, little-endian**, no compression, no base64. Mono mixes are upmixed to stereo.
-- Ordering: plugin SHOULD pull missing hashes sequentially; one outstanding `getAudio` per connection in v1.
-- The plugin is the requester (§14.2): pulling rather than being pushed to is what gives it backpressure.
+- Payload encoding (fixed, engine-bound): **raw `float32` PCM, 44.1 kHz, stereo,
+  interleaved, little-endian**. No compression, no base64. Mono mixes are upmixed to
+  stereo by OpenUtau before transmission.
+- The plugin **SHOULD** pull missing hashes sequentially; this version allows **one
+  outstanding `getAudio` per connection**.
+- The plugin is the requester by design: pulling rather than being pushed to is what gives
+  the plugin backpressure over a slow DAW track.
 
 #### `ping` (notification)
 
-`{}` every 5 s.
+```json
+{}
+```
+
+- Sent every 5 s. Any message from the peer also counts as liveness; `ping` exists for
+  otherwise-idle connections.
 
 #### `playbackStarted` (notification)
 
-`{}` on DAW transport play rising edge; OpenUtau flushes pending debounced updates (§7).
+```json
+{}
+```
 
-#### `playhead` (notification) — v1.1
+- Sent on the DAW transport's play rising edge. OpenUtau flushes all pending debounced
+  updates (§7) before playback begins, so the plugin plays against current state.
+
+#### `playhead` (notification) — since 1.1
 
 ```json
 { "positionMs": 12500.0, "playing": false }
 ```
 
-- The DAW's transport position, **one-way towards OpenUtau**: the received position simply overwrites OpenUtau's playhead, converted to ticks on the project's own time axis. The reverse direction does not exist — OpenUtau never reports its own position, and there is no reply or acknowledgement.
-- `positionMs` is absolute milliseconds on the shared timeline — the same coordinate `updatePartLayout`'s `startMs` uses. Moves smaller than **5 ticks** at the destination are ignored as jitter.
-- Throttling is the sender's choice. The reference bridge reports **state changes immediately**, **every 100 ms while playing**, and **only when a parked playhead moves more than 50 ms**. Receivers must tolerate any pacing.
+| Field | Type | Meaning |
+|---|---|---|
+| `positionMs` | number | DAW transport position, absolute milliseconds on the shared timeline — the same coordinate system as `updatePartLayout`'s `startMs` |
+| `playing` | bool | DAW transport state |
 
-#### `bpm` (notification) — v1.1
+- **One-way towards OpenUtau.** The received position overwrites OpenUtau's playhead,
+  converted to ticks on the project's own time axis. There is no reverse direction, reply,
+  or acknowledgement.
+- Moves smaller than **5 ticks** at the destination are ignored as jitter.
+- Pacing is the sender's choice; receivers **MUST** tolerate any pacing. The reference
+  plugin sends state changes immediately, every 100 ms while playing, and only when a
+  parked playhead moves more than 50 ms.
+
+#### `bpm` (notification) — since 1.1
 
 ```json
 { "bpm": 137.5 }
 ```
 
-- The DAW project's **base** tempo: the tempo the host reports at the start of its timeline, not
-  the tempo under the playhead. Without ARA there is no tempo-map sync (§1): OpenUtau uses this
-  only as a guard — warning the user once per distinct mismatch, with a **±0.5 BPM** tolerance,
-  that bars will misalign — never to retempo-map the project.
-- The reference bridge reports it only while the playhead is within 100 ms of the timeline start,
-  only once a value has held still for a second, and never more than once every 5 s. A project
-  that carries a tempo map moves the tempo the host reports as the playhead walks it; relaying
-  those samples would raise a warning per ramp step for a mismatch that is not there — and a
-  tempo map that matches OpenUtau's aligns in any case, because the audio was rendered through
-  it before it was sent. The receiver shows each of these as a dialog, so a sender that paces
-  them any faster turns one edit into a stack of windows.
+- The DAW project's tempo, sent when it changes. OpenUtau uses this only as a guard —
+  warning the user, once per distinct value outside a **±0.5 BPM** tolerance, that bars
+  will misalign. It never retempo-maps the project (no tempo-map sync in this version).
 
-#### `bindingChanged` (notification) — v1.3
+#### `bindingChanged` (notification) — since 1.3
 
 ```json
-{ "trackId": "t4kq2m7xa5b", "hostTrackName": "Lead Vox" }
+{ "trackId": "tq3kz7m2xa5", "hostTrackName": "Lead Vocal" }
 ```
 
-- Which track the instance is bound to now. `trackId` is the bound id even while that track is missing from the project (the instance is then silent, §6.4), and `null` only when it is bound to none yet (a fresh instance before the first `updateTracks`, or a position past the end). `hostTrackName` is the DAW's own name for the track the instance sits on, when the host reports one (CLAP `track-info`), and `null` otherwise; it is informational, e.g. for a tool that matches DAW tracks to voices.
-- Sent **after every `init`** — OpenUtau forgets an instance's binding when the connection drops — and again **whenever either field changes**, whoever changed it: the plugin's window, the host's parameter or automation, a restored DAW session, a migration (§6.4) or `bindTrack`.
-- OpenUtau uses it to show each instance's track and to warn when two instances play the same one, which doubles its level in the DAW.
+| Field | Type | Meaning |
+|---|---|---|
+| `trackId` | string or null | The id of the track the instance is bound to, or `null` when it is bound to none |
+| `hostTrackName` | string or null | The DAW's own name for the track the instance sits on, when the host reports one; informational |
 
-### 6.4 Track binding (v1.3)
+- Sent once after every `init` answer (the binding OpenUtau knew from a previous connection
+  is discarded on reconnect), and again whenever the binding changes, whoever changed it:
+  the plugin window, host automation, a restored DAW project, or `bindTrack`.
+- A plugin **MAY** also re-send it unchanged (for example, to confirm a `bindTrack` for the
+  track it is already bound to); OpenUtau treats a repeat as a confirmation, not an error.
+- `trackId` may name a track OpenUtau's project no longer has (§6.3).
+- Only a peer that negotiated minor 3 or above sends it. A 1.2 OpenUtau ignores it as an
+  unknown notification (§5.1).
 
-Up to 1.2 an instance names its track by position (`trackNo`), so inserting, deleting or reordering tracks in OpenUtau moves DAW tracks onto other voices. From 1.3 an instance binds to a track's `id`:
+### 6.3 Track Identity — since 1.3
 
-- **Resolution.** On every `updateTracks` the instance looks its id up and plays the parts whose `trackId` matches. When the id is missing (the track was deleted, or another project is open) the instance is **silent** and **keeps the id**, so undoing the deletion brings the voice back. It never falls back to a position or a name at run time — both are reused by unrelated tracks (new tracks are named `Track1`, `Track2`, … in every project).
-- **Picking by position.** A pick in the plugin's window or through its host parameter names a position; the instance binds to the id of the track at that position, then follows it. Only a value that differs from the one the host last sent (or was told by a report of the window's pick) is a pick. A reorder moves the parameter without the host sending anything, so a lane that still holds, or re-asserts, its number from before the reorder does not rebind; a lane that moves to a new number does, by position. When a reorder moves the bound track, the instance updates its parameter and tells the host to re-read it (CLAP `params.rescan`), rather than reporting a user's movement.
-- **Migration.** State saved before 1.3 holds only a position. The first `updateTracks` with ids gives it the id at that position, and the instance asks the host to save (CLAP `state.mark_dirty`). An OpenUtau project saved before ids existed gets them when it is opened, and OpenUtau counts them as unsaved changes once a plugin has seen them: unless the project is saved, the next open makes new ids and the instances go silent until picked again.
-- **Older peers.** Against an OpenUtau that sends no ids, the position is the binding, as in 1.2. The reference bridge's saved state keeps 1.1's layout and appends the id, so an older build of the plugin still loads it.
+Every OpenUtau track has a stable **id**: a string that identifies the track in its project
+and is saved in the `.ustx` file. Unlike its position, the id survives reordering, so a
+plugin bound by id keeps playing the same track when tracks are moved, added or removed.
 
-### 6.5 MIDI input (reserved — not in v1)
+- **Format.** Opaque to plugins: compare ids as exact strings. The reference client makes
+  them as `t` followed by 10 characters of `a–z2–7`; plugins **MUST NOT** depend on that.
+- **Lifetime.** An id stays with its track across save/load, reordering, renaming and
+  undo/redo of a removal. Duplicating a track, importing tracks that would collide, or
+  starting a project from a template gives the new tracks new ids.
+- **Projects saved before ids existed** get ids when opened. OpenUtau marks such a project
+  modified as soon as it sends those ids while a 1.3 peer is connected, since that peer
+  will remember them, so closing prompts to save; a plain open without such a peer stays
+  unmodified.
+- **Missing track.** A bound id may name a track the project no longer has (the track was
+  deleted, or the instance was bound before `updateTracks` named it). The instance then
+  plays **nothing** — it **MUST NOT** fall back to another track — and **SHOULD** keep the
+  id, so undoing the deletion brings its audio back without rebinding. It reports the id
+  as usual in `bindingChanged`; OpenUtau shows it as a deleted track.
+- **Without ids.** A plugin connected to an OpenUtau below 1.3 receives no `id` or
+  `trackId`, and **MUST** keep binding by position (`trackNo`), as in 1.2.
 
-Reserved for a future message family (e.g. `notification:midiNotes`, `request:recordMidi`). The PR #2187 plugin received `MidiEvent*` in `run()` but never relayed it; v1 does not define this direction.
+### 6.4 MIDI Input (Reserved — Not in This Version)
 
----
+A future message family (e.g. `notification:midiNotes`, `request:recordMidi`) is reserved.
+Implementations **MUST NOT** invent wire shapes for this direction under the v1 namespace.
 
-## 7. Sync Semantics & Debouncing
+## 7. Synchronization Semantics
 
-- OpenUtau subscribes to `DocManager` command stream; reacts to render/volume/pan changes while connected.
-- Debounce: `updateUstx` + `updateTracks` + `updateProjectInfo` (v1.1) = **1 s**; `updatePartLayout`/audio = **5 s**.
-- **Playback flush:** on `playbackStarted`, both debounce queues flush before playback begins.
-- **Full sync:** after every (re)connect: `updateUstx` → `updateTracks` → `updateProjectInfo` (v1.1) → `updatePartLayout`(+ audio pull), serialized by a semaphore; one update in flight per connection.
+- OpenUtau observes its project's command stream and pushes changes while connected.
+- **Debounce windows:**
 
-## 8. Error Handling
+| Message group | Debounce |
+|---|---|
+| `updateUstx`, `updateTracks`, `updateProjectInfo` | 1 s |
+| `updatePartLayout` (+ the audio pulls it triggers) | 5 s |
 
-- Control request timeout → treat connection as dead (disconnect + reconnect).
-- Malformed control line → warning log, keep connection.
-- **Data-frame violation** (stream ends before `length` bytes consumed) → protocol error → disconnect.
-- Non-user-initiated disconnect → reconnect with backoff `500 ms / 1 s / 2 s`, then notify user.
-- User-initiated disconnect → optional final update, then raw `close`.
+- **Playback flush:** on `playbackStarted`, all debounce queues flush before playback
+  begins.
+- **Full sync:** after every (re)connect, in this order, serialized so that one update is
+  in flight per connection:
+
+```
+init (USTX baseline) → [updateUstx, only if edited since the baseline] → updateTracks
+  → updateProjectInfo → updatePartLayout (+ audio pulls)
+```
+
+## 8. Audio Path Contract
+
+- The wire audio is **pre-fader**: OpenUtau's `volume`, `pan` and `muted` fields are not
+  applied to it. The DAW owns gain, pan, mute and solo, so the dry signal entering its
+  effects chain stays stable while the vocal performance is edited.
+- Pre-fader output is scaled by a **constant output trim of √0.5 (≈ 0.7071, −3.01 dB) per
+  channel**. OpenUtau pans constant-power, so its own playback of a centred track puts
+  cos(π/4) on each channel; a receiver that bypassed panning without this trim would sit a
+  systematic 3 dB above the level the performance was tuned against. The trim is **not**
+  mixer state and never follows `volume`, `pan` or `muted`.
+- Receivers **MUST NOT** expect the mixer fields to describe the signal they receive.
 
 ## 9. Connection Lifecycle
 
@@ -282,72 +459,158 @@ plugin binds :port, writes discovery file (with apiVersion)
         │
 OpenUtau scans discovery dir → probe port → TCP connect
         │
-request:init (5 s) → full USTX baseline + version check
+request:init (5 s timeout) → full USTX baseline + version check
         │
 steady state: debounced updates; audio pulled by hash on demand
         │
-DAW plays → notification:playbackStarted → flush pending
+plugin (1.3) → notification:bindingChanged (once after init, then on every change)
+        │
+DAW plays   → notification:playbackStarted → flush pending updates
+DAW moves   → notification:playhead / notification:bpm
         │
 disconnect (error) → backoff ×3 → re-init + full sync
-disconnect (user)   → final update → "close" → teardown
+disconnect (user)  → optional final update → "close" → teardown
 ```
 
-## 10. Compatibility & Versioning Policy
+## 10. Compatibility and Versioning Policy
 
-- **Append-only.** New minors add messages/fields/kinds; never change the meaning of existing fields.
-- **Kind namespaces.** Semantically changed kinds get suffixed, e.g. `updatePartLayoutV2`.
-- **Unknown fields** ignored by receivers.
-- `apiVersion` in discovery file + `init` response; major mismatch refuses connection.
-- **1.1 → 1.2:** `updateTracks` gained optional per-track `singer`/`engine` informational fields; nothing else changed, and 1.1 plugins interoperate unchanged.
-- **1.2 → 1.3:** track identity. `updateTracks[].id` and `updatePartLayout.parts[].trackId` (always sent), `bindTrack` (OpenUtau → plugin, only to 1.3 plugins) and `bindingChanged` (plugin → OpenUtau, sent whatever minor was negotiated; a 1.2 OpenUtau ignores the unknown kind); instances bind by id (§6.4). 1.2 plugins and a 1.2 OpenUtau interoperate unchanged: each side ignores what it does not know, and the position stays the binding against a peer without ids.
+- **Append-only.** New minor versions add messages, fields and kinds; they **MUST NOT**
+  change the meaning of existing fields.
+- **Kind namespaces.** A semantically changed message gets a new kind with a version
+  suffix (e.g. `updatePartLayoutV2`) rather than an in-place change.
+- **Unknown-field tolerance.** Receivers **MUST** ignore fields they do not know; this is
+  what makes minor skew safe (§4.2).
+- Version identification lives in the discovery file and the `init` response (§4.2).
+- **1.1 → 1.2:** `updateTracks` gained the optional per-track `singer` and `engine`
+  informational fields. Nothing else changed; 1.1 implementations interoperate unchanged.
+  The newer side **MUST** omit these two fields when the peer negotiated a minor below 2.
+- **1.2 → 1.3:** stable track ids (§6.3). Added: the `id` field of each `updateTracks` entry,
+  the `trackId` field of each `updatePartLayout` entry, the `bindTrack` request (OpenUtau →
+  plugin) and the `bindingChanged` notification (plugin → OpenUtau). Nothing existing
+  changed meaning; `trackNo` keeps its 1.2 meaning and is still sent.
+  - **Exception to the omission rule above:** `id` and `trackId` are sent to every peer,
+    including one that negotiated minor 2. OpenUtau builds each stream's payload once and
+    sends it to all connected instances, so withholding the ids from a 1.2 peer would
+    withhold them from every 1.3 instance connected at the same time. A 1.2 peer ignores
+    them as unknown fields. The rule still holds for the `singer`/`engine` pair, and for
+    messages: `bindTrack` is only sent to a peer that negotiated minor 3 or above.
+  - **OpenUtau 1.3 with a 1.2 plugin:** the plugin keeps binding by position and never
+    sends `bindingChanged`; OpenUtau shows no binding for it and never sends it `bindTrack`.
+  - **OpenUtau 1.2 with a 1.3 plugin:** no ids arrive, so the plugin binds by position
+    (§6.3). OpenUtau 1.2 ignores `bindingChanged` as an unknown notification.
+  - **Mixed instances** of 1.2 and 1.3 plugins may be connected to the same project at once;
+    each binds by the means its negotiated minor allows, and the shared payloads stay valid
+    for all of them.
+- **Shaping for a peer.** Until a peer's `init` answer arrives, its negotiated minor is
+  unknown: OpenUtau sends it nothing but `init`, and leaves it out when choosing the minor a
+  shared payload is built for. Once `init` is answered, the peer receives `updateTracks`,
+  `updateProjectInfo` and `updatePartLayout` for itself; `init` already carried the USTX
+  baseline, and an `updateUstx` follows first only if the project was edited after that
+  baseline was taken.
 
-## 11. Security & Trust Model
+## 11. Security and Trust Model
 
-- Loopback only; dynamic port; no authentication. Any local process of the same user can read the project + audio. Matches the ACE Bridge model; accepted for v1.
-- Mitigations: random high port, per-user discovery dir, no cross-machine path.
-- Caveat: do not run OpenUtau in multi-user shared sessions.
+- Loopback only, dynamic port, no authentication. Any local process running as the same
+  user can read the project document and rendered audio. This matches the trust model of
+  comparable bridge tools (e.g. ACE Studio's bridge) and is accepted for this version.
+- Mitigations: random high port, owner-only discovery directory (on Unix the discovery
+  directory is tightened to mode 0700 before scanning and publishing, and a directory this
+  user does not own is refused outright), published files carry mode 0600, no cross-machine path.
+- Caveat: on a shared-`/tmp` Linux system, a file planted in the discovery directory *before*
+  OpenUtau first tightens it could still be scanned. Do not run OpenUtau in multi-user shared
+  sessions.
 
-## 12. Reference Implementations
+## 12. Error Handling
 
-| Side | Location | Notes |
+| Condition | Required behavior |
+|---|---|
+| Control request timeout (10 s) | Treat the connection as dead: disconnect and reconnect |
+| Malformed control line | Log a warning; keep the connection |
+| Unknown `request:` kind | Failed `DawResult` envelope; keep the connection |
+| Unknown `notification:` kind | Log and ignore |
+| Data frame truncated (stream ends before `length` bytes) | Protocol error: disconnect |
+| Frame `length` above the 256 MiB bound | Protocol error: refuse, do not allocate |
+| Non-user-initiated disconnect | Reconnect with backoff 500 ms / 1 s / 2 s, then notify the user |
+| User-initiated disconnect | Optional final update, then the bare `close` line, then teardown |
+
+## 13. Implementation Checklist for Plugin Authors
+
+A conforming plugin:
+
+1. Binds a dynamic TCP port on `127.0.0.1` and publishes the discovery file (§4.1),
+   deleting it on shutdown.
+2. Implements the control-plane framing and the `DawResult` envelope (§5.1), answering
+   unknown requests with a failed envelope instead of dropping the connection.
+3. Implements the data-plane framing (§5.2), including the decimal-string hash rule and
+   the 256 MiB length bound, and answers `getAudio` with a frame, not an envelope (§6.2).
+4. Handles `init` (version echo), `updateUstx` (atomic replacement), `updatePartLayout`
+   (hash dedup + `missingAudios`), and tolerates `updateTracks`/`updateProjectInfo`.
+5. Sends `ping` every 5 s; sends `playbackStarted` on the DAW's play edge; optionally
+   sends `playhead` and `bpm`.
+6. Treats the wire audio as pre-fader 44.1 kHz stereo `float32` already trimmed by √0.5
+   per channel (§8).
+7. Handles reconnection gracefully: any non-user-initiated disconnect is followed by
+   OpenUtau's re-`init` and a full sync (§9).
+8. Cleans up its discovery file when the host unloads it.
+9. **1.3:** binds by track id when ids arrive and by position when they do not; selects
+   parts by `trackId`; plays nothing while bound to a missing track; answers `bindTrack`;
+   and sends `bindingChanged` after every `init` and on every binding change (§6.3).
+
+## 14. Conformance Testing
+
+- **OpenUtau side (unit + conformance):** framing, request/response/timeout, heartbeat and
+  debounce-flush are covered by `OpenUtau.Test/Core/DawIntegration/`. A loopback test
+  plugin (`DawTestPlugin`) plays the plugin half over the shipping transport code, and a
+  conformance suite drives `init → updateTracks → updateProjectInfo → updatePartLayout →
+  getAudio → playbackStarted` (plus the 1.1 `playhead`/`bpm`) against the real manager
+  through a real discovery directory. The 1.3 additions are covered by
+  `DawTrackBindingTest` (ids on the wire, `bindingChanged`, `bindTrack` success, refusal
+  and confirmation timeout, mixed 1.2/1.3 peers, no broadcast before `init`) and by the
+  conformance suite's reorder test (`id` and `trackId` stay aligned across move, undo and
+  redo).
+- **Plugin side:** an independent test client that replays recorded transcripts —
+  including binary frames — against the plugin and asserts responses. Once the two sides
+  share no code, the transcript harness is the only honest contract test, and plugin
+  authors are encouraged to build one.
+
+## Appendix A — Constants Summary
+
+| Constant | Value | Where defined |
 |---|---|---|
-| Server (plugin) | separate repo | New implementation. **Do not carry over PR #2187's `DawPlugin/` code**; reuse only the mechanisms in this doc |
-| Client (API) | `OpenUtau.Core/DawIntegration/` (this repo) | `DawMessages.cs`, `DawTransport.cs`, `DawServerFinder.cs`, `DawAudio.cs`, `DawManager.cs` — new code |
+| Audio sample format | `float32`, interleaved, little-endian | §5.2, §6.2 |
+| Sample rate | 44 100 Hz (fixed, not negotiated) | §1 |
+| Channels | 2 (mono mixes upmixed) | §6.2 |
+| Output trim | √0.5 per channel (−3.01 dB), constant | §8 |
+| Hash function | XXH64, serialized as a decimal string | §5.2 |
+| Maximum frame length | 268 435 456 bytes (256 MiB) | §5.2 |
+| Discovery directory | `%TEMP%/OpenUtau/PluginServers/` | §4.1 |
+| `init` timeout | 5 s | §3.1 |
+| Request timeout | 10 s | §3.1 |
+| Heartbeat interval | 5 s | §3.1 |
+| Liveness check | every 2 s | §3.1 |
+| Dead threshold | 15 s | §3.1 |
+| Reconnect backoff | 500 ms, 1 s, 2 s | §3.1 |
+| `bindTrack` confirmation wait | 3 s | §3.1, §6.1 |
+| Playhead jitter floor | 5 ticks | §6.2 |
+| BPM mismatch tolerance | ±0.5 | §6.2 |
+| Protocol version | `1.3` | §4.2 |
 
-## 13. Test Strategy
+## Appendix B — Design Notes
 
-- **Main repo (unit):** framing (control + data plane), request/response/timeout, heartbeat, debounce flush — `OpenUtau.Test/Core/DawIntegration/`.
-- **Main repo (conformance):** `DawTestPlugin` is a loopback TCP server that plays the plugin half, built on the shipping `DawTransport` so the framing is only implemented once; `DawConformanceTest` drives `init → updateTracks → updateProjectInfo → updatePartLayout → getAudio → playbackStarted` (and the v1.1 `playhead`/`bpm` notifications) against the real `DawManager` through a real discovery directory.
-- **Plugin repo (conformance):** an independent test client that replays recorded transcripts (including binary frames) against the plugin and asserts responses — the only way to keep both sides honest once code is fully separated.
+For reviewers evaluating the shape of the API; not part of the conformance contract.
 
-## 14. Open Questions (before v1 freeze)
-
-1. **`apiVersion`** — field in discovery file + echoed in `init` (recommended) or implicit?
-2. **Audio pull model** — `getAudio` request/response (recommended, gives the plugin backpressure) vs. OpenUtau pushing `audio` frames unprompted.
-3. **Audio cache lifetime** — plugin caches decoded audio by hash; v1 keeps cache ownership entirely on the plugin side. OK?
-4. **MIDI direction** — explicitly out of v1 (§6.5). Confirm scope.
-5. **Discovery file naming** — recommend `<plugin-name>-<instance>.json` to avoid collisions.
-6. **Multi-client** — one active socket per plugin instance in v1.
-7. **Tempo sync** — likely v1.1 (`notification:tempoMap`); leave wire space.
-
-Resolved decisions (recorded for the record):
-
-- **Hash width** — RESOLVED: XXH64 (up from the PR's XXH32), serialized as decimal strings everywhere (§5.2). Receiver verifies frame `length` as a cheap integrity cross-check.
-- **`apiVersion` (14.1)** — RESOLVED: carried in the discovery file *and* echoed in the `init` response, so a plugin that advertises one version and speaks another is still caught (§4, §6.1).
-- **Audio pull model (14.2)** — RESOLVED: `getAudio` request/response, listed under §6.2 because the plugin is the requester.
-- **`init` direction** — RESOLVED: OpenUtau pushes the USTX baseline in the `init` *request*; the response carries only `apiVersion`. OpenUtau owns the project, so the baseline is one-way (§6.1).
-
-## 15. Why PR #2187 is discarded
-
-The PR is valuable as a prototype but cannot be the base of the API-first split:
-
-1. **Audio-in-JSON is not viable.** Its `updateAudio` shipped `base64(gzip(float32 PCM))` inside a JSON line: +33 % base64 overhead, poor gzip ratio on PCM, and the whole message assembled in memory (multi-MB strings, repeated copies). A 10 s part is ~3.5 MB raw → ~4.7 MB base64 before gzip even helps.
-2. **Single-line framing forces full buffering.** No streaming path for large payloads; receiver must materialize the entire message.
-3. **Cross-repo footprint.** 84 commits / +3409 lines spanned the main repo plus an embedded DPF plugin with its own CI matrix and submodules — exactly what the API-first split wants to avoid.
-4. **Untestable seam.** With the plugin sharing no code, a text-transcript conformance harness (this doc's §13) becomes the only honest contract test; the PR had only client-side unit tests.
-
-What is kept from the PR: discovery-file pattern with port probing, XXH64 hash dedup + `missingAudios` pull, heartbeat + reconnect backoff, `playbackStarted` flush semantics, the part-layout sync model. (The PR used XXH32; v1 upgrades to XXH64.)
-
----
-
-*Draft distilled from reviewing openutau/OpenUtau PR #2187 (`add/vst-integration` @ `455d7f9c`). Line format and audio path are a fresh design; fixed constants (44.1 kHz stereo float32) reflect OpenUtau engine limits, verified in `PlaybackManager.cs`.*
+- **Audio never travels in JSON.** A base64-in-JSON encoding costs +33 % before any
+  compression, compresses poorly on PCM, and forces the whole message to be materialized
+  in memory. The length-prefixed binary plane keeps the control plane readable and the
+  audio path streaming-friendly, with a fixed, engine-bound format instead of a
+  negotiation.
+- **Pull-based audio.** Making the plugin request audio by hash gives it backpressure: a
+  slow DAW track simply pulls slower, instead of OpenUtau flooding a socket ahead of the
+  consumer.
+- **XXH64, as decimal strings.** Fast enough to hash every rendered frame, and collisions
+  are negligible; the decimal-string rule exists because 64-bit values overflow the
+  2^53 safe-integer range of `double`-based JSON parsers. The receiver's `length`
+  cross-check is a deliberately cheap integrity backstop.
+- **Plugin as server.** An instance that listens and advertises itself maps one-to-one
+  onto a DAW track the user just added — no pairing step, no broker process, and OpenUtau
+  stays a pure client with no listening surface of its own.

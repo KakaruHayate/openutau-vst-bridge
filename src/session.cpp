@@ -228,14 +228,17 @@ void Session::PumpBinding() {
 }
 
 bool Session::OnBindTrack(const std::string &trackId, std::string *error) {
-    bool known = std::any_of(tracks_.begin(), tracks_.end(),
-                             [&](const TrackInfo &track) { return track.id == trackId; });
-    if (!known) {
-        *error = "No track has the id " + trackId + ".";
-        return false;
-    }
+    // Accept an id the last updateTracks did not name: that list is debounced, so a track the
+    // user has just added or reordered can be newer than it. The binding is then missing until
+    // the next updateTracks, exactly as for a track deleted after it was bound.
+    //
+    // The confirmation is not a change, so Rebind would have nothing to send. The host waits
+    // for bindingChanged after every successful bindTrack, even when it names the current id;
+    // reset the sent mark so the next PumpBinding reports it.
+    (void)error;
     const std::string previousId = binding_.trackId;
     binding_.trackId = trackId;
+    bindingSent_ = false;
     Rebind(previousId);
     return true;
 }

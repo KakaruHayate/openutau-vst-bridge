@@ -179,7 +179,7 @@ std::string BuildFailEnvelope(const std::string &error) {
 std::string BuildOkEnvelope() {
     Json envelope = {
         {"success", true},
-        {"data", nullptr},
+        {"data", Json::object()},
         {"error", nullptr},
     };
     return envelope.dump();

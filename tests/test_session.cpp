@@ -748,11 +748,32 @@ TEST_CASE("The binding is reported after init and follows bindTrack") {
     CHECK(session.ConsumeStateDirty());
     CHECK(session.ConsumeParamsChanged());
 
-    REQUIRE(utau.Send(bridge::BuildRequestLine("b-2", kind::kBindTrack, R"({"trackId":"tz"})")));
-    ControlLine refused = utau.ReadControl();
-    REQUIRE(refused.kind == ControlKind::Response);
-    CHECK(refused.payload.find(R"("success":false)") != std::string::npos);
-    CHECK(session.SavedBinding().trackId == "tb");
+    // Binding the id it already has is still confirmed: OpenUtau waits for bindingChanged
+    // after every successful bindTrack, and treats an unchanged report as the confirmation.
+    REQUIRE(utau.Send(bridge::BuildRequestLine("b-2", kind::kBindTrack, R"({"trackId":"tb"})")));
+    ControlLine repeated = utau.ReadControl();
+    REQUIRE(repeated.kind == ControlKind::Response);
+    CHECK(repeated.payload.find(R"("success":true)") != std::string::npos);
+    ControlLine confirmed = NextNotification(utau, kind::kBindingChanged);
+    CHECK(confirmed.payload.find(R"("trackId":"tb")") != std::string::npos);
+
+    // An id the last updateTracks did not name is accepted: a just-added track can be newer
+    // than the debounced list. The instance is missing (silent) until the next list arrives.
+    REQUIRE(utau.Send(bridge::BuildRequestLine("b-3", kind::kBindTrack, R"({"trackId":"tz"})")));
+    ControlLine pending = utau.ReadControl();
+    REQUIRE(pending.kind == ControlKind::Response);
+    CHECK(pending.payload.find(R"("success":true)") != std::string::npos);
+    ControlLine missing = NextNotification(utau, kind::kBindingChanged);
+    CHECK(missing.payload.find(R"("trackId":"tz")") != std::string::npos);
+    REQUIRE(WaitUntil([&] { return session.UiCopy().unbound; }));
+    CHECK(session.SavedBinding().trackId == "tz");
+
+    REQUIRE(utau.Send(bridge::BuildNotificationLine(
+        kind::kUpdateTracks,
+        R"({"tracks":[{"id":"ta","name":"A"},{"id":"tb","name":"B"},{"id":"tz","name":"C"}]})")));
+    REQUIRE(WaitUntil([&] { return session.TrackNo() == 2; }));
+    CHECK_FALSE(session.UiCopy().unbound);
+    CHECK(session.SavedBinding().trackId == "tz");
 
     session.Stop();
 }

@@ -1,6 +1,6 @@
 # OpenUtau Bridge User Manual
 
-**Version 1.0.1 · For OpenUtau builds with DAW Integration (protocol v1.2, compatible with v1.1 hosts)**
+**Version 1.0.1 · For OpenUtau builds with DAW Integration (protocol v1.3, compatible with v1.1 hosts)**
 
 This manual covers **day-to-day use**: installation, connecting, the everyday workflow,
 where each feature lives, and what to check when something goes wrong. For what changed
@@ -115,6 +115,9 @@ project has no reliable audio path, so nothing it delivers can be guaranteed.
   says so; undoing the deletion brings it back. Picking a track (in the window or through
   the parameter) binds the instance to whichever track is at that number at that moment;
   automation that moves the parameter to a new number picks by number the same way.
+- **With an older OpenUtau (protocol 1.2 or earlier), the position remains the binding**:
+  that host has no track ids, so reordering still moves instances onto other voices. The
+  plugin still works normally; stable following needs both sides to speak 1.3.
 - **Save the OpenUtau project once after connecting a project made with an older OpenUtau**:
   its tracks get their ids when it is opened, and if it is closed without saving, the next
   open gives them new ones and the instances go silent until you pick their tracks again.
