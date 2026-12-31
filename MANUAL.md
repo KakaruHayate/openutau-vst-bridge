@@ -1,6 +1,6 @@
 # OpenUtau Bridge User Manual
 
-**Version 1.0.1 · For OpenUtau builds with DAW Integration (protocol v1.3, compatible with v1.1 hosts)**
+**Version 1.2.0 · For OpenUtau builds with DAW Integration (protocol v1.3, compatible with v1.1 hosts)**
 
 This manual covers **day-to-day use**: installation, connecting, the everyday workflow,
 where each feature lives, and what to check when something goes wrong. For what changed

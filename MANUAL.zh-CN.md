@@ -1,6 +1,6 @@
 # OpenUtau Bridge 使用说明书
 
-**版本 1.0.1 · 适用于带 DAW Integration 功能的 OpenUtau（协议 v1.3，兼容 v1.1 主程序）**
+**版本 1.2.0 · 适用于带 DAW Integration 功能的 OpenUtau（协议 v1.3，兼容 v1.1 主程序）**
 
 本说明书讲的是**日常怎么用**：安装、连接、每天写歌的流程、各个功能在哪、出问题了去哪查。本版的变更内容见《发布说明》（`RELEASE.zh-CN.md`）。
 

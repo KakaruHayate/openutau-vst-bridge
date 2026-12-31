@@ -1,6 +1,44 @@
 # OpenUtau Bridge Release Notes
 
-**Version 1.1.1 · Protocol v1.2 · 2026-11-25**
+**Version 1.2.0 · Protocol v1.3 · 2026-12-31**
+
+1.2.0 adds stable track binding (PR #20, by tcpassos). An instance used to remember only
+the number of its OpenUtau track, so inserting, deleting or reordering tracks moved a DAW
+track onto another voice. Protocol 1.3 gives each track a persistent id; the plugin binds
+to that id and follows the track, while its position and parameter number update themselves.
+
+- **Reordering keeps the voice**, including while the track list and the part layout arrive
+  in different debounced streams. Parts are selected by their owning `trackId`.
+- **A deleted track is silent, not reassigned.** The instance keeps the id so undoing the
+  deletion restores its audio; it never falls back to the same number or name at run time.
+- **OpenUtau can bind an instance** with `bindTrack`; the plugin confirms with
+  `bindingChanged`, including a repeat for the id it already had. A report that arrives
+  before the request's response also counts.
+- **The wire format is unchanged apart from its version**: 44.1 kHz stereo float32 over
+  loopback, audio pulled by hash, and the existing pre-fader output contract.
+
+**Compatibility.** Protocol 1.3 is additive. An OpenUtau 1.3 host still pairs with a 1.2
+plugin, and a 1.3 plugin still pairs with a 1.2 (or 1.1) host. Without track ids the plugin
+keeps binding by position, exactly as before; stable following needs both sides at 1.3.
+When a host without ids is authoritative, any saved 1.3 id is dropped, so switching between
+old and new OpenUtau cannot leave a stale binding that later silences the instance.
+
+The plugin state keeps the old 12-byte prefix and appends the id. A new plugin reads old
+state and adopts an id from the first track list; an older plugin still reads the prefix
+when loading a new DAW project, though saving through it drops the appended id. A project
+opened by OpenUtau 1.3 for the first time needs to be saved once for its ids to persist.
+
+**Readability in light-theme DAWs.** The Cocoa panel now paints its own dark surface instead
+of leaving the host's background visible. Reaper's default light theme no longer shows a
+silver panel behind the light labels (#21). The fixed dark palette remains the intended
+design; it is now actually opaque on macOS.
+
+The macOS and Linux bundles are still unsigned; the re-signing and Flatpak notes in
+`README.md` apply as before.
+
+---
+
+## 1.1.1 · 2026-11-25
 
 1.1.1 is a host-integration fix for the floating editor (PR #19, by tcpassos). Closing the
 editor with its own close box hid the window but never told the host, so a DAW that tracks

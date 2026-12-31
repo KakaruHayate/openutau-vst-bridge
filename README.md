@@ -21,6 +21,10 @@ one and you must change the other.**
   "OpenUtau Track" parameter chooses which track the instance answers for. All instances
   share one OpenUtau connection per instance; each advertises itself through its own
   discovery file.
+- **Stable track binding (protocol v1.3).** An instance follows its OpenUtau track's
+  persistent id, so inserting, deleting or reordering tracks no longer moves it onto
+  another voice. A deleted track is silent until undo brings it back. Against an older
+  host without ids, the position remains the binding as in v1.2.
 - **Pre-fader output (v1.0).** OpenUtau's volume/pan/mute fields stay on the wire but are
   not applied: the DAW owns gain, pan, mute and solo, with a constant √0.5 trim so the
   level matches OpenUtau's own centred-track playback.
