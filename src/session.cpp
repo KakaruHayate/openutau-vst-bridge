@@ -169,6 +169,14 @@ void Session::Republish() {
 void Session::Rebind(std::string previousId) {
     const int previousTrackNo = trackNo_.load();
     const bool wasUnbound = unbound_.load();
+    // A peer without ids cannot preserve or validate a 1.3 binding. Position is the whole
+    // binding there, so drop the remembered id rather than carrying a stale one back to a
+    // later 1.3 session, where it could name nothing and silence the instance. A 1.3 list
+    // will adopt an id again at this position.
+    if (tracksReceived_ && !tracks_.empty() && !TracksCarryIds(tracks_) &&
+        !binding_.trackId.empty()) {
+        binding_.trackId.clear();
+    }
     Resolution resolved = Resolve(&binding_, tracks_);
     route_ = resolved.trackNo;
     // A pick the worker has not taken yet already set the value the host and window show; it

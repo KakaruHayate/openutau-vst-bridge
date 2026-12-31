@@ -817,6 +817,26 @@ TEST_CASE("A restored binding is what the host holds; only a migration asks it t
         CHECK(WaitUntil([&] { return session.UiCopy().unbound; }));
         CHECK(session.SavedBinding().trackId == "tb");
     }
+    SUBCASE("A host without ids demotes an id binding to position") {
+        bridge::Binding saved;
+        saved.trackId = "tb";
+        saved.trackNo = 1;
+        session.RestoreBinding(saved);
+        REQUIRE(utau.Send(bridge::BuildNotificationLine(
+            kind::kUpdateTracks,
+            R"({"tracks":[{"name":"A"},{"name":"B"}]})")));
+        REQUIRE(WaitUntil([&] { return session.UiCopy().tracks.size() == 2; }));
+        REQUIRE(WaitUntil([&] { return session.SavedBinding().trackId.empty(); }));
+        CHECK(session.TrackNo() == 1);
+        CHECK_FALSE(session.UiCopy().unbound);
+        CHECK(WaitUntil([&] { return session.ConsumeStateDirty(); }));
+
+        // Back on a 1.3 host, the position adopts the track id again.
+        REQUIRE(utau.Send(bridge::BuildNotificationLine(kind::kUpdateTracks, tracks)));
+        REQUIRE(WaitUntil([&] { return session.SavedBinding().trackId == "tb"; }));
+        CHECK(session.TrackNo() == 1);
+        CHECK_FALSE(session.UiCopy().unbound);
+    }
     SUBCASE("A pick the worker has not taken yet is what gets saved") {
         session.SetTrackNo(1);
         bridge::Binding saved = session.SavedBinding();

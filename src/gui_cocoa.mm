@@ -115,6 +115,20 @@ static std::string TrackLabel(const bridge::TrackInfo &track, size_t index) {
     return self;
 }
 
+- (void)drawRect:(NSRect)dirtyRect {
+    // This panel deliberately uses a fixed dark palette (the same surface as the Win32
+    // backend), but NSView does not paint a background by default. Without this fill a
+    // light host theme (Reaper's default, for example) shows through in the VST3 wrapper,
+    // leaving the light labels almost invisible. Paint the panel's own surface so the
+    // dark appearance is actually the one on screen.
+    NSColor *surface = [NSColor colorWithSRGBRed:32.0 / 255.0
+                                            green:32.0 / 255.0
+                                             blue:32.0 / 255.0
+                                            alpha:1.0];
+    [surface setFill];
+    NSRectFill(dirtyRect);
+}
+
 - (void)trackPicked:(id)sender {
     (void)sender;
     NSInteger picked = [_tracks indexOfSelectedItem];
